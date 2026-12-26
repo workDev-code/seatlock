@@ -1,56 +1,84 @@
 # SeatLock
 
-[![CI](https://github.com/emirkabacali/seatlock/actions/workflows/ci.yml/badge.svg)](https://github.com/emirkabacali/seatlock/actions/workflows/ci.yml)
-![Java 17](https://img.shields.io/badge/Java-17-blue)
-![Spring Boot 4](https://img.shields.io/badge/Spring%20Boot-4.0-6DB33F)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+> **Một chiếc ghế không bao giờ được bán hai lần — kể cả khi nhiều người cùng bấm mua tại một thời điểm.**
 
-SeatLock is an event ticket booking REST API built with Spring Boot. Its core goal is simple
-to state and hard to get right:
+SeatLock là dự án cá nhân full-stack mô phỏng luồng đặt vé sự kiện: **tìm sự kiện → chọn ghế → giữ ghế → thanh toán → quản lý booking**. Trọng tâm của dự án không phải CRUD mà là xử lý **tranh chấp đồng thời** và **tính idempotent của thanh toán** — hai chỗ rất dễ sinh lỗi trong hệ thống bán vé thực tế.
 
-**A seat must never be sold twice, even under heavy concurrent traffic.**
+![Java](https://img.shields.io/badge/Java-17-ED8B00?logo=openjdk&logoColor=white)
+![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4.0-6DB33F?logo=springboot&logoColor=white)
+![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=0B1F2A)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-4169E1?logo=postgresql&logoColor=white)
+![Redis](https://img.shields.io/badge/Redis-7-DC382D?logo=redis&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
+![CI](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF?logo=githubactions&logoColor=white)
 
-Ticket sales are a classic concurrency problem: when thousands of users try to buy the same
-seats at the same moment, a naive implementation will happily sell one seat to several people.
-SeatLock reproduces that bug in a test, then fixes it — and proves the fix with concurrent
-integration tests against real PostgreSQL and Redis.
+> **Lưu ý:** Đây là portfolio/learning project. Thanh toán đang được mô phỏng, dự án chưa được triển khai cho production.
 
-> This is a portfolio/learning project. It runs locally and in CI; it is not deployed anywhere,
-> and payments are simulated.
+## Tóm tắt nhanh
 
-## Highlights
+| | |
+|---|---|
+| **Vai trò** | Dự án cá nhân — full-stack (backend, frontend, testing, Docker, CI) |
+| **Bài toán** | Đặt ghế đồng thời, giữ ghế tạm thời, chống thanh toán trùng |
+| **Giải pháp chính** | Redis seat hold + Lua, optimistic/pessimistic locking, scheduled expiry, `Idempotency-Key` |
+| **Bằng chứng** | 108 test pass; test 30 luồng tranh 1 ghế: chiến lược an toàn cho đúng 1 thành công, 29 nhận `409`; chiến lược `NAIVE` tái hiện bug bán trùng |
+| **Trạng thái** | Chạy local bằng Docker Compose, có UI, Swagger UI và GitHub Actions CI |
 
-- **Concurrency-safe booking** with optimistic (`@Version`) and pessimistic (`SELECT ... FOR UPDATE`)
-  locking, compared side by side against a deliberately naive strategy
-- **Redis seat holds** with TTL as a fast first gate in front of the database (atomic Lua script)
-- **Automatic hold expiry** via a scheduled job using `FOR UPDATE SKIP LOCKED`
-- **Idempotent payments** with an `Idempotency-Key` header and database-level double-charge protection
-- **JWT authentication** with role-based access (`USER` / `ADMIN`), BCrypt password hashing
-- **Consistent errors** in RFC 9457 problem detail format, OpenAPI / Swagger UI
-- **108 tests**: Mockito unit tests and Testcontainers integration tests, run on every push by GitHub Actions
-- **One-command stack**: `docker compose up` builds and starts the app, PostgreSQL and Redis
+## Điểm nhấn kỹ thuật
 
-## Architecture
+- **Chống bán trùng ghế ở hai lớp:** Redis giữ ghế tạm thời bằng TTL và Lua script atomic; PostgreSQL là source of truth với transaction và locking. Redis lỗi thì vẫn fallback về database locking.
+- **So sánh ba chiến lược locking:** `NAIVE` để tái hiện bug double booking, `OPTIMISTIC` dùng `@Version` (mặc định), `PESSIMISTIC` dùng `SELECT ... FOR UPDATE` theo thứ tự id để tránh deadlock.
+- **Thanh toán idempotent:** bắt buộc `Idempotency-Key`, lưu request hash SHA-256, trả lại đúng response cũ khi retry, và có partial unique index ở database để chặn việc một booking bị thanh toán thành công hai lần.
+- **Tự động giải phóng ghế hết hạn:** scheduled job chạy mỗi 30 giây, dùng `FOR UPDATE SKIP LOCKED` để nhiều instance không xử lý trùng.
+- **Bảo mật và lỗi nhất quán:** JWT HS256, BCrypt, phân quyền `USER`/`ADMIN`, DTO cho mọi request/response, lỗi theo chuẩn RFC 9457 Problem Detail.
+- **UI hoàn chỉnh:** React 19 + TypeScript + Tailwind CSS, có countdown giữ ghế, polling trạng thái ghế, xử lý `409` khi ghế vừa bị người khác giữ, responsive đến 390px.
+- **Kiểm thử thực tế:** unit test bằng Mockito; integration test với PostgreSQL/Redis thật qua Testcontainers; concurrency test dùng `CountDownLatch`.
+
+## Bài toán cốt lõi: làm sao để không bán trùng ghế?
+
+Đặt ghế là một thao tác **check-then-act**: đọc ghế → kiểm tra còn trống → đánh dấu đã giữ. Nếu hai request chạy cùng lúc, cả hai có thể cùng vượt qua bước kiểm tra trước khi request kia kịp ghi dữ liệu.
+
+SeatLock cài đặt song song ba chiến lược trong `SeatReserver` để có thể so sánh và chứng minh bằng test:
+
+| Chiến lược | Cách hoạt động | Khi nhiều request tranh cùng một ghế |
+|---|---|---|
+| `NAIVE` (chỉ để demo) | Đọc, kiểm tra rồi bulk update bỏ qua version | **Bán trùng** |
+| `OPTIMISTIC` (mặc định) | `@Version`; update có điều kiện `WHERE id = ? AND version = ?` | 1 request thắng, còn lại nhận `409` |
+| `PESSIMISTIC` | `SELECT ... FOR UPDATE`, khóa các ghế theo thứ tự id | 1 request thắng, còn lại chờ rồi nhận `409` |
+
+Kết quả thực tế từ `BookingConcurrencyIntegrationTest` — 30 luồng cùng được thả ra một lúc bằng `CountDownLatch`:
+
+```text
+NAIVE        10 booking cùng trỏ tới 1 ghế (double booking)
+OPTIMISTIC    1 thành công, 29 nhận 409
+PESSIMISTIC   1 thành công, 29 nhận 409
+```
+
+Ngoài ra còn có test cho các request nhiều ghế chồng lấn nhau (ví dụ `{1,2}`, `{2,3}`, ...) và test race condition qua HTTP: đúng một request nhận `201`, tất cả request còn lại nhận `409`.
+
+**Trade-off:** optimistic locking không giữ khóa database và fail nhanh, phù hợp với transaction ngắn và mức tranh chấp vừa phải. Pessimistic locking tuần tự hóa các dòng "hot", tránh làm lại việc nhưng giữ row lock và connection trong lúc chờ. Có thể đổi chiến lược bằng biến môi trường `BOOKING_LOCKING_STRATEGY`.
+
+## Kiến trúc
 
 ```mermaid
 flowchart LR
-    client([Client]) -->|HTTP + JWT| api
+    ui["React UI<br/>Vite + TypeScript"] -->|REST + JWT| api
 
-    subgraph app [Spring Boot application]
-        api[Controllers<br/>DTOs + validation] --> svc[Services<br/>business rules]
-        svc --> repo[Repositories<br/>Spring Data JPA]
-        job[[BookingExpiryJob<br/>@Scheduled]] --> svc
+    subgraph app["Spring Boot application"]
+        api["Controllers<br/>DTO + validation"] --> svc["BookingService<br/>orchestrator"]
+        svc --> writer["BookingWriter<br/>transaction"]
+        writer --> repo["Repositories<br/>Spring Data JPA"]
+        job["BookingExpiryJob<br/>@Scheduled"] --> expiry["BookingExpiryService<br/>FOR UPDATE SKIP LOCKED"]
+        expiry --> repo
     end
 
-    svc -->|seat holds, TTL| redis[(Redis)]
-    repo -->|locking, constraints| pg[(PostgreSQL<br/>Flyway migrations)]
+    svc -->|"seat holds + TTL (Lua)"| redis[(Redis)]
+    repo -->|"locking + constraints"| pg[(PostgreSQL<br/>Flyway migrations)]
 ```
 
-The code follows a layered structure: `controller` → `service` → `repository` → `entity`,
-with `dto`, `exception`, `config` and `security` packages. Entities are never exposed; every
-request and response is a DTO record.
+Code theo kiến trúc phân lớp `controller → service → repository → entity`, tách thêm `dto`, `exception`, `config`, `security`. Entity không bao giờ được trả trực tiếp ra ngoài; mọi request/response đều dùng DTO record.
 
-### Booking flow
+### Luồng đặt ghế
 
 ```mermaid
 sequenceDiagram
@@ -60,275 +88,190 @@ sequenceDiagram
     participant W as BookingWriter (transaction)
     participant DB as PostgreSQL
 
-    C->>S: POST /bookings {eventId, seatIds}
-    S->>R: hold all seats (Lua, all-or-nothing, TTL 10 min)
-    alt a seat is already held
-        R-->>S: rejected
-        S-->>C: 409 (database not touched)
-    else holds acquired (or Redis unavailable)
-        S->>W: create booking
-        W->>DB: lock / version-check seats, AVAILABLE → HELD, insert booking
-        alt conflict in the database
+    C->>S: POST /api/v1/bookings {eventId, seatIds}
+    S->>R: giữ tất cả ghế bằng Lua (all-or-nothing, TTL 10 phút)
+    alt Có ghế đã bị giữ
+        R-->>S: từ chối
+        S-->>C: 409 — chưa mở transaction database
+    else Giữ được ghế (hoặc Redis không khả dụng)
+        S->>W: tạo booking
+        W->>DB: transaction + lock/version check ghế
+        alt Database phát hiện conflict
             W-->>S: conflict
-            S->>R: release holds
+            S->>R: nhả các hold vừa giữ
             S-->>C: 409
-        else success
-            W-->>S: PENDING booking
+        else Thành công
+            W-->>S: booking PENDING
             S-->>C: 201
         end
     end
 ```
 
-A booking is `PENDING` until it is paid (`CONFIRMED`, seats `BOOKED`), cancelled (`CANCELLED`)
-or its hold runs out (`EXPIRED`); in the last two cases its seats become `AVAILABLE` again.
+Một booking đi qua các trạng thái: `PENDING → CONFIRMED` khi thanh toán thành công, `CANCELLED` khi người dùng hủy, hoặc `EXPIRED` khi hết thời gian giữ ghế. Khi hủy/hết hạn, ghế được đưa về `AVAILABLE`.
 
-## How double booking is prevented
+### Redis seat hold
 
-Booking a seat is a *check-then-act* operation: read the seat, check that it is `AVAILABLE`,
-mark it `HELD`. If two requests run this at the same time, both can pass the check before
-either writes, and both believe they got the seat.
+Trước khi chạm tới PostgreSQL, `SeatHoldService` giữ từng ghế bằng một key Redis có TTL và một token ngẫu nhiên. Một Lua script đảm bảo thao tác giữ nhiều ghế là **all-or-nothing**: hoặc giữ được tất cả, hoặc không giữ ghế nào. Nếu có ghế đã bị người khác giữ, request nhận `409` ngay mà không cần mở transaction database.
 
-SeatLock implements three strategies side by side (`SeatReserver`) so the difference can be
-measured:
+Điểm quan trọng: **Redis chỉ là lớp tối ưu, không phải source of truth**.
 
-| Strategy | How it works | Outcome under contention |
-|----------|--------------|--------------------------|
-| `NAIVE` (demo only) | Read, check, then a bulk `UPDATE` that ignores the version column | **Double booking** |
-| `OPTIMISTIC` (default) | `@Version` column; Hibernate updates with `WHERE id = ? AND version = ?`. A stale version updates 0 rows and the transaction fails | One winner, others fail fast with `409` |
-| `PESSIMISTIC` | `SELECT ... FOR UPDATE` locks the seat rows (in id order to avoid deadlocks); other transactions wait, then see `HELD` | One winner, others wait and then get `409` |
+- Database step lỗi → hold trong Redis được nhả lại.
+- Hủy booking → nhả hold nếu đúng token sở hữu.
+- Redis không truy cập được → booking vẫn đúng nhờ database locking, nhưng mỗi request phải chờ timeout Redis 2 giây trước khi fallback.
 
-`BookingConcurrencyIntegrationTest` releases 30 threads at the same moment (`CountDownLatch`)
-against the same seat on a real PostgreSQL. A typical run:
+### Giải phóng ghế hết hạn
 
-```text
-NAIVE        10 successful bookings for the same seat
-OPTIMISTIC    1 success, 29 conflicts
-PESSIMISTIC   1 success, 29 conflicts
-```
+Redis tự xóa key khi hết TTL, nhưng database vẫn cần được cập nhật. `BookingExpiryJob` chạy mỗi 30 giây, tìm các booking `PENDING` đã quá hạn và chuyển sang `EXPIRED`, đồng thời trả ghế về `AVAILABLE`. Job dùng `FOR UPDATE SKIP LOCKED` để bỏ qua các dòng đang được transaction khác xử lý thay vì phải chờ.
 
-With `NAIVE`, the number of "winners" matches the connection pool size: every transaction that
-reaches the database before the first commit sees the seat as available. Further tests cover
-overlapping multi-seat requests (`{1,2}`, `{2,3}`, … — no seat ever ends up in two bookings)
-and the same race over HTTP (exactly one `201`, all others `409`).
+Trong khoảng từ lúc hold hết hạn đến lần chạy job tiếp theo (tối đa 30 giây), ghế vẫn đang là `HELD` trong database và request mới sẽ nhận `409`.
 
-**Trade-offs.** Optimistic locking holds no database locks and rejects losers immediately,
-which suits short transactions and moderate contention. Pessimistic locking serializes access
-to hot rows, which avoids wasted work under heavy contention but holds row locks and database
-connections while others wait. The strategy is configurable via `BOOKING_LOCKING_STRATEGY`.
+### Thanh toán idempotent
 
-### Seat holds in Redis
+`POST /api/v1/bookings/{id}/pay` yêu cầu header `Idempotency-Key`. Mục tiêu: người dùng bấm đúp hoặc client tự retry sẽ không bị trừ tiền hai lần.
 
-Before the database step, a booking request tries to hold all requested seats in Redis
-(`SeatHoldService`): one key per seat, owned by a random hold token, expiring after the hold
-duration (10 minutes by default). A Lua script makes this all-or-nothing and atomic. If any
-seat is already held, the request is rejected with `409` **without opening a database
-transaction**, which keeps load off PostgreSQL when many users hit the same seats.
+- Booking row được khóa bằng `SELECT ... FOR UPDATE`, nên các retry đồng thời cho cùng booking được xử lý lần lượt.
+- Nếu key đã được dùng, hệ thống trả lại đúng status và body cũ kèm header `Idempotent-Replayed: true`.
+- Dùng lại key cho request khác (booking khác hoặc phương thức thanh toán khác) → `422`, phát hiện qua SHA-256 request hash.
+- Partial unique index `UNIQUE (booking_id) WHERE status = 'SUCCEEDED'` đảm bảo ở tầng database rằng một booking không thể được thanh toán thành công hai lần.
 
-Redis is an optimization, not the source of truth:
+Payment đang được mô phỏng bởi `SimulatedPaymentGateway`: `pm_card_declined` và `pm_card_insufficient_funds` sẽ thất bại, các phương thức khác thành công. Payment thất bại giữ booking ở `PENDING` để người dùng thử lại với key mới cho đến khi hết hạn giữ ghế.
 
-- If the database step fails, the Redis holds are released again.
-- Cancelling a booking releases its holds immediately (only keys owned by its token).
-- If Redis is unreachable, booking falls back to database locking only (correct, but each
-  request waits for the Redis timeout of 2 s first).
+`PaymentConcurrencyIntegrationTest` gửi 10 request đồng thời với cùng key (chỉ tạo một payment, response giống nhau) và với các key khác nhau (đúng 1 thành công, 9 nhận `409`).
 
-### Hold expiry
+## Giao diện
 
-Redis forgets expired holds by itself, but the database must be updated too. A scheduled job
-(`BookingExpiryJob`, every 30 s) marks overdue `PENDING` bookings as `EXPIRED` and releases
-their seats. It selects bookings with `FOR UPDATE SKIP LOCKED`, so rows that are being changed
-by another transaction — or by the same job on another application instance — are skipped
-instead of waited for. Between the end of a hold and the next job run (≤ 30 s), the seat is
-still `HELD` in the database and new bookings for it get `409`.
+### Ảnh chụp giao diện
 
-### Idempotent payments
+| Trang chủ | Chọn ghế |
+|:---:|:---:|
+| ![Trang chủ SeatLock](docs/screenshots/01-home.png) | ![Chọn ghế](docs/screenshots/02-seat-selection.png) |
+| **Thanh toán & giữ ghế** | **Vé của tôi sau khi thanh toán** |
+| ![Thanh toán](docs/screenshots/03-checkout.png) | ![Vé của tôi](docs/screenshots/04-bookings.png) |
 
-`POST /api/v1/bookings/{id}/pay` requires an `Idempotency-Key` header. A double-clicked button
-or an automatic client retry must not charge twice:
+Ảnh chụp từ app chạy local với dữ liệu demo.
 
-- The booking row is locked (`SELECT ... FOR UPDATE`), so all attempts for one booking —
-  including concurrent retries — run one after another.
-- If the user already sent this key, the stored result is returned (same status and body) with
-  `Idempotent-Replayed: true`, and nothing is charged.
-- Reusing a key for a different request (other booking or payment method, detected via a
-  SHA-256 request hash) returns `422`.
-- A partial unique index (`UNIQUE (booking_id) WHERE status = 'SUCCEEDED'`) guarantees at the
-  database level that a booking is never paid twice.
+UI nằm trong `frontend/` và được build vào image Spring Boot khi chạy Docker Compose:
 
-Payments are simulated (`SimulatedPaymentGateway`, similar to Stripe test cards):
-`pm_card_declined` and `pm_card_insufficient_funds` fail, any other payment method succeeds.
-A failed payment leaves the booking `PENDING`, so the user can retry with a new key until the
-hold expires. `PaymentConcurrencyIntegrationTest` sends 10 simultaneous requests with the same
-key (one payment row, identical responses) and with different keys (exactly one success, nine
-`409`s).
+- **Trang chủ:** danh sách sự kiện, tìm kiếm và lọc.
+- **Chi tiết sự kiện:** thông tin sự kiện, thống kê ghế còn trống.
+- **Chọn ghế:** sơ đồ ghế theo khu vực/hàng, cập nhật trạng thái mỗi 5 giây, tối đa 10 ghế mỗi booking, xử lý conflict `409`.
+- **Thanh toán:** countdown 10 phút, chọn phương thức thanh toán mô phỏng, xử lý thành công/thất bại và retry.
+- **Booking của tôi:** xem danh sách, thanh toán hoặc hủy booking.
+- **Xác thực:** modal đăng nhập/đăng ký, JWT lưu trong `localStorage`.
 
-## Tech stack
+## Công nghệ
 
-| Area           | Technology                                                    |
-|----------------|---------------------------------------------------------------|
-| Backend        | Java 17, Spring Boot 4 (Web MVC, Data JPA, Validation, Security) |
-| Frontend       | React 19, Vite, TypeScript, Tailwind CSS 4, React Router      |
-| Database       | PostgreSQL 17, Flyway migrations (`ddl-auto: validate`)       |
-| Cache / holds  | Redis 7                                                       |
-| Security       | Spring Security OAuth2 Resource Server (JWT, HS256), BCrypt   |
-| Testing        | JUnit 5, Mockito, AssertJ, Spring Boot Test, Testcontainers   |
-| Infrastructure | Docker (multi-stage build), Docker Compose, GitHub Actions    |
-| Docs           | springdoc-openapi (Swagger UI)                                |
+| Thành phần | Công nghệ |
+|---|---|
+| Backend | Java 17, Spring Boot 4 (Web MVC, Data JPA, Validation, Security) |
+| Frontend | React 19, Vite, TypeScript, Tailwind CSS 4, React Router |
+| Database | PostgreSQL 17, Flyway (`ddl-auto: validate`) |
+| Cache / seat hold | Redis 7 |
+| Security | JWT HS256, BCrypt, phân quyền `USER` / `ADMIN` |
+| Testing | JUnit 5, Mockito, AssertJ, Spring Boot Test, Testcontainers |
+| Hạ tầng | Docker multi-stage build, Docker Compose, GitHub Actions |
+| Tài liệu API | springdoc-openapi, Swagger UI |
 
-## Getting started
+## Chạy thử local
 
-**Prerequisites:** Docker. For local development without the app container: Java 17 and Node 24+ (for the React frontend).
-
-### Run everything with Docker Compose
+**Yêu cầu:** Docker. Nếu muốn chạy backend/frontend ngoài container thì cần thêm Java 17 và Node 24+.
 
 ```bash
-cp .env.example .env      # then set JWT_SECRET (at least 32 bytes), e.g. openssl rand -base64 48
+cp .env.example .env
+
+# Tạo JWT_SECRET (tối thiểu 32 byte) rồi điền vào .env
+openssl rand -base64 48
+
 docker compose up -d --build
 curl http://localhost:8080/actuator/health
-```
 
-This builds the React UI and the application image, then starts everything together with
-PostgreSQL and Redis. The web UI is available at `http://localhost:8080`, Swagger UI at
-`http://localhost:8080/swagger-ui.html`, and the health endpoint at
-`http://localhost:8080/actuator/health`. If `ADMIN_EMAIL` and `ADMIN_PASSWORD` are set in
-`.env`, an admin account is created on first startup.
-
-To populate a few sample venues, events and seat maps for the UI:
-
-```bash
+# Tạo dữ liệu mẫu: venue, event, sơ đồ ghế
 python3 scripts/seed_demo.py
 ```
 
-### Local development
+Sau khi chạy:
 
-Backend (terminal 1):
+- Web UI: `http://localhost:8080`
+- Swagger UI: `http://localhost:8080/swagger-ui.html`
+- Health check: `http://localhost:8080/actuator/health`
+
+Nếu cổng `6379` trên máy đang được dùng bởi Redis khác, đổi `REDIS_PORT` trong `.env` (ví dụ `6380`) trước khi chạy Compose.
+
+### Chạy development không dùng container cho app
+
+Backend:
 
 ```bash
-cp .env.example .env               # set JWT_SECRET
+cp .env.example .env
 docker compose up -d postgres redis
-./mvnw spring-boot:run             # Windows: .\mvnw.cmd spring-boot:run
+./mvnw spring-boot:run
 ```
 
-Frontend (terminal 2):
+Frontend (terminal khác):
 
 ```bash
 cd frontend
 npm install
-npm run dev                        # http://localhost:5173, /api is proxied to :8080
+npm run dev   # http://localhost:5173, /api được proxy sang :8080
 ```
 
-The application imports `.env` on startup (`spring.config.import`); real environment variables
-take precedence. It refuses to start without a valid `JWT_SECRET`.
-
-To serve the production frontend bundle from Spring Boot during local development:
+## Kiểm thử
 
 ```bash
-cd frontend && npm run build       # writes to src/main/resources/static
-cd .. && ./mvnw spring-boot:run    # UI at http://localhost:8080
+./mvnw test
 ```
 
-### Configuration
+Docker cần đang chạy để Testcontainers khởi tạo PostgreSQL và Redis thật.
 
-| Variable | Default | Purpose |
-|----------|---------|---------|
-| `JWT_SECRET` | — (required) | HMAC key for signing tokens, at least 32 bytes |
-| `JWT_TTL` | `PT1H` | Access token lifetime |
-| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | — | Optional admin account created on startup |
-| `DB_URL` / `DB_USERNAME` / `DB_PASSWORD` | local Compose database | PostgreSQL connection |
-| `REDIS_HOST` / `REDIS_PORT` | `localhost` / `6379` | Redis connection |
-| `BOOKING_HOLD_DURATION` | `PT10M` | How long seats stay held before payment |
-| `BOOKING_LOCKING_STRATEGY` | `OPTIMISTIC` | `OPTIMISTIC` or `PESSIMISTIC` (`NAIVE` is unsafe, demo only) |
-| `BOOKING_EXPIRY_INTERVAL` | `PT30S` | How often expired holds are cleaned up |
+- **Unit test:** business rule với Mockito, không dựng Spring context.
+- **Integration test:** full context + MockMvc + PostgreSQL/Redis thật qua Testcontainers.
+- **Concurrency test:** 30 luồng dùng `CountDownLatch` để tạo race condition và kiểm tra kết quả trực tiếp trong database.
 
-## API
+Hiện có **108 test**, tất cả đều pass. GitHub Actions chạy `./mvnw -B verify` và build Docker image trên mỗi push vào `main` và mỗi pull request.
 
-Interactive documentation: `http://localhost:8080/swagger-ui.html`.
+## API và tài liệu
 
-### Authentication
+Swagger UI: `http://localhost:8080/swagger-ui.html`
 
-Stateless JWT bearer tokens (HS256, 1 hour by default). Public registration creates `USER`
-accounts; `ADMIN` accounts come from configuration.
+Các nhóm endpoint chính:
 
-```bash
-curl -X POST http://localhost:8080/api/v1/auth/register \
-  -H 'Content-Type: application/json' -d '{"email":"jane@example.com","password":"secret-password"}'
+<details>
+<summary>Xem danh sách endpoint</summary>
 
-curl -X POST http://localhost:8080/api/v1/auth/login \
-  -H 'Content-Type: application/json' -d '{"email":"jane@example.com","password":"secret-password"}'
-# → {"accessToken":"eyJ...","tokenType":"Bearer","expiresIn":3600}
-```
+| Method | Endpoint | Mô tả |
+|---|---|---|
+| POST | `/api/v1/auth/register` | Tạo tài khoản `USER` |
+| POST | `/api/v1/auth/login` | Lấy JWT access token |
+| GET | `/api/v1/venues`, `/api/v1/venues/{id}` | Xem venue (public) |
+| POST/PUT/DELETE | `/api/v1/venues`, `/api/v1/venues/{id}` | Quản lý venue (`ADMIN`) |
+| GET | `/api/v1/events`, `/api/v1/events/{id}` | Xem event (public) |
+| POST/PUT | `/api/v1/events`, `/api/v1/events/{id}` | Quản lý event (`ADMIN`) |
+| PATCH | `/api/v1/events/{id}/status` | Đổi trạng thái event (`ADMIN`) |
+| POST | `/api/v1/events/{id}/seats` | Tạo sơ đồ ghế cho event `DRAFT` (`ADMIN`) |
+| GET | `/api/v1/events/{id}/seats` | Xem ghế của event (public) |
+| POST | `/api/v1/bookings` | Giữ tối đa 10 ghế, tạo booking `PENDING` |
+| GET | `/api/v1/bookings/me`, `/api/v1/bookings/{id}` | Xem booking của chính mình |
+| POST | `/api/v1/bookings/{id}/pay` | Thanh toán mô phỏng, yêu cầu `Idempotency-Key` |
+| POST | `/api/v1/bookings/{id}/cancel` | Hủy booking `PENDING` và nhả ghế |
 
-| Access     | Endpoints                                                              |
-|------------|------------------------------------------------------------------------|
-| Public     | `POST /api/v1/auth/*`, all `GET` venue/event/seat endpoints, health, API docs |
-| `ADMIN`    | Creating and changing venues, events and seat maps                     |
-| Any user   | Bookings and payments (own bookings only)                              |
+</details>
 
-Missing or invalid tokens return `401`; insufficient roles return `403`; other users'
-bookings return `404`.
+Quyền truy cập: public với auth và các API đọc catalog; `ADMIN` cho thao tác ghi catalog; người dùng đã đăng nhập cho booking/payment. Thiếu token trả `401`, sai role trả `403`, truy cập booking của người khác trả `404` để tránh lộ dữ liệu.
 
-### Endpoints
+Lỗi trả về theo chuẩn [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) Problem Detail. Lỗi validation liệt kê từng field không hợp lệ.
 
-| Method | Endpoint                          | Description                                              |
-|--------|-----------------------------------|----------------------------------------------------------|
-| POST   | `/api/v1/auth/register`           | Create a `USER` account                                  |
-| POST   | `/api/v1/auth/login`              | Obtain a JWT access token                                |
-| GET    | `/api/v1/venues`                  | List venues (paginated: `page`, `size`, `sort`)          |
-| GET    | `/api/v1/venues/{id}`             | Get a venue                                              |
-| POST   | `/api/v1/venues`                  | Create a venue                                           |
-| PUT    | `/api/v1/venues/{id}`             | Update a venue                                           |
-| DELETE | `/api/v1/venues/{id}`             | Delete a venue (409 if it has events)                    |
-| GET    | `/api/v1/events`                  | List events (paginated, optional `status` filter)        |
-| GET    | `/api/v1/events/{id}`             | Get an event                                             |
-| POST   | `/api/v1/events`                  | Create an event (starts as `DRAFT`)                      |
-| PUT    | `/api/v1/events/{id}`             | Update an event                                          |
-| PATCH  | `/api/v1/events/{id}/status`      | Change status (`DRAFT → ON_SALE → FINISHED`, or `CANCELLED`) |
-| POST   | `/api/v1/events/{id}/seats`       | Generate the seat map of a `DRAFT` event (sections × rows × seats, max 10,000) |
-| GET    | `/api/v1/events/{id}/seats`       | List seats, optional `status` filter                     |
-| POST   | `/api/v1/bookings`                | Hold up to 10 seats of an `ON_SALE` event (`PENDING` booking) |
-| GET    | `/api/v1/bookings/me`             | List the current user's bookings (paginated)             |
-| GET    | `/api/v1/bookings/{id}`           | Get one of the current user's bookings                   |
-| POST   | `/api/v1/bookings/{id}/pay`       | Pay for a `PENDING` booking (simulated, requires `Idempotency-Key`) |
-| POST   | `/api/v1/bookings/{id}/cancel`    | Cancel a `PENDING` booking and release its seats         |
+## Hạn chế và hướng phát triển
 
-Errors use the [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem detail format.
-Validation errors list every invalid field:
+- Thanh toán chỉ là mô phỏng. Với payment provider thật, lời gọi ra bên ngoài nên tách khỏi database transaction (pending record + provider idempotency key hoặc webhook).
+- Access token chưa có refresh token hoặc cơ chế thu hồi trước khi hết hạn.
+- Khi Redis down, mỗi request phải chờ timeout 2 giây; có thể thêm circuit breaker để tránh độ trễ này.
+- Chưa có rate limiting, metrics export hoặc structured logging.
+- Chưa deploy public; dự án đang chạy local bằng Docker Compose.
 
-```json
-{
-  "type": "about:blank",
-  "title": "Validation failed",
-  "status": 400,
-  "detail": "One or more fields are invalid",
-  "instance": "/api/v1/venues",
-  "errors": [{ "field": "name", "message": "must not be blank" }]
-}
-```
+## Điều tôi muốn nhà tuyển dụng thấy
 
-## Testing
-
-```bash
-./mvnw test     # Docker must be running
-```
-
-| Level | What | Examples |
-|-------|------|----------|
-| Unit | Business rules with mocked dependencies (Mockito), no Spring context | `BookingServiceTest`, `SeatServiceTest`, `EventStatusTest` |
-| Integration | Full application context, MockMvc, real PostgreSQL and Redis via Testcontainers | `CatalogApiIntegrationTest`, `AuthSecurityIntegrationTest`, `PaymentApiIntegrationTest` |
-| Concurrency | Many threads released at once with a `CountDownLatch`; results checked against the database | `BookingConcurrencyIntegrationTest`, `PaymentConcurrencyIntegrationTest` |
-
-All integration test classes share one cached Spring context and one set of containers
-(`AbstractIntegrationTest`). Security tests use real tokens from the login endpoint; other
-tests use Spring Security's mocked JWTs. GitHub Actions runs the full suite and builds the
-Docker image on every push and pull request.
-
-## Limitations and possible next steps
-
-- Payments are simulated; a real provider call would move out of the database transaction
-  (pending record + provider-side idempotency key, or webhooks).
-- Access tokens cannot be revoked before they expire (no refresh tokens or deny list).
-- While Redis is down, every booking waits for the Redis timeout; a circuit breaker would avoid that.
-- No rate limiting, metrics export or structured logging yet.
+Điểm chính của SeatLock không phải là số lượng endpoint, mà là cách xử lý các tình huống dễ sai trong hệ thống thật: **race condition, retry, timeout, rollback và đảm bảo dữ liệu nhất quán giữa Redis và PostgreSQL**. Các quyết định kỹ thuật đều được kiểm chứng bằng test có thể chạy lại, thay vì chỉ mô tả trên giấy.
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+MIT — xem file [LICENSE](LICENSE).
